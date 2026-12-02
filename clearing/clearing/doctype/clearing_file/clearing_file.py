@@ -670,7 +670,14 @@ def update_status_to_cleared(doc, method):
         needs_save = True
 
     if needs_save:
-        clearing_file_doc.save()
+        try:
+            clearing_file_doc.save()
+        except Exception:
+            frappe.log_error(
+                frappe.get_traceback(),
+                f"update_status_to_cleared: failed to save {clearing_file_name}",
+            )
+            raise
 
 
 @frappe.whitelist()

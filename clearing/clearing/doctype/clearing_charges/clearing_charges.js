@@ -109,18 +109,23 @@ frappe.ui.form.on("Clearing Charges", {
 
     await ensure_manual_charge_disbursement_entries(frm);
 
-    frappe.call({
+    const jeResp = await frappe.call({
       method: "clearing.clearing.doctype.clearing_charges.clearing_charges.get_disbursement_journal_entries_detailed",
       args: { clearing_file: frm.doc.clearing_file },
-      callback(r) {
-        const rows = r.message || [];
-        if (!rows.length) {
-          frappe.msgprint(__("No outstanding Journal Entries were found for this Clearing File."));
-          return;
-        }
-        open_payment_dialog(frm, rows);
-      },
     });
+    const jeRows = jeResp.message || [];
+    const invoiceRows = await get_outstanding_service_invoices(frm);
+
+    if (!jeRows.length && !invoiceRows.length) {
+      frappe.msgprint(
+        __(
+          "No outstanding Journal Entries or submitted Sales Invoices were found for this document."
+        )
+      );
+      return;
+    }
+
+    open_payment_dialog(frm, jeRows, invoiceRows);
   },
 });
 
@@ -185,14 +190,12 @@ function ensure_default_invoice_rows(frm) {
 function fetch_clearance_rows(frm, doctype, chargeType) {
   return frappe
     .call({
-      method: "frappe.client.get_list",
+      method:
+        "clearing.clearing.doctype.clearing_charges.clearing_charges.get_clearance_rows_in_target_currency",
       args: {
-        doctype,
-        filters: {
-          clearing_file: frm.doc.clearing_file,
-          paid_by_clearing_agent: 1,
-        },
-        fields: ["name", "total_charges"],
+        doctype: doctype,
+        clearing_file: frm.doc.clearing_file,
+        target_currency: frm.doc.currency || null,
         limit_page_length: 500,
       },
     })
@@ -200,7 +203,7 @@ function fetch_clearance_rows(frm, doctype, chargeType) {
       const rows = r.message || [];
       return rows.map((row) => ({
         charge_type: chargeType,
-        amount: flt(row.total_charges || 0),
+        amount: flt(row.converted_total_charges || 0),
       }));
     })
     .catch(() => []);
@@ -316,6 +319,9 @@ function get_invoice_eligible_charges(frm) {
       if (!charge || !charge.is_invoice) {
         return false;
       }
+      if (!charge.name) {
+        return false;
+      }
       if (charge.invoice_reference) {
         return false;
       }
@@ -323,7 +329,7 @@ function get_invoice_eligible_charges(frm) {
     })
     .map((charge, index) => {
       const idx = charge.idx || index + 1;
-      const key = charge.name || `charge-${idx}`;
+      const key = charge.name;
       const chargeCurrency = currency;
       const formattedAmount = format_currency(flt(charge.amount || 0), chargeCurrency);
       return {
@@ -793,7 +799,7 @@ function open_invoice_dialog(frm, eligibleCharges) {
       },
     ],
     primary_action_label: __("Create Invoice"),
-    primary_action(values) {
+    async primary_action(values) {
       const selected = (values.charges || []).filter(Boolean);
       if (!selected.length) {
         frappe.msgprint(__("Select at least one charge to invoice."));
@@ -806,56 +812,47 @@ function open_invoice_dialog(frm, eligibleCharges) {
         frappe.msgprint(__("Unable to locate the selected charges. Please try again."));
         return;
       }
-      create_invoice_from_charges(frm, charges, values.posting_date, dialog);
+      await create_invoice_from_charges(frm, charges, values.posting_date, dialog);
     },
   });
 
   dialog.show();
 }
 
-function create_invoice_from_charges(frm, charges, postingDate, dialog) {
-  const items = charges.map((charge) => ({
-    item_code: charge.charge_type,
-    qty: charge.quantity || 1,
-    rate: flt(charge.amount || 0),
-    amount: flt(charge.amount || 0),
-  }));
+async function create_invoice_from_charges(frm, charges, postingDate, dialog) {
+  const selectedRows = (charges || []).map((row) => row && row.name).filter(Boolean);
+  if (!selectedRows.length || selectedRows.length !== (charges || []).length) {
+    frappe.msgprint(
+      __("Please save the document and ensure selected charge rows are persisted before generating invoice.")
+    );
+    return;
+  }
 
-  frappe.call({
-    method: "frappe.client.insert",
-    args: {
-      doc: {
-        doctype: "Sales Invoice",
-        customer: frm.doc.consigee,
-        items,
-        posting_date: postingDate || frappe.datetime.nowdate(),
+  try {
+    const response = await frappe.call({
+      method: "clearing.api.sales_invoice.make_sales_invoice_draft",
+      args: {
         clearing_charges: frm.doc.name,
-        currency: frm.doc.currency || undefined,
+        charge_rows: selectedRows,
+        posting_date: postingDate || null,
       },
-    },
-    freeze: true,
-    freeze_message: __("Preparing Sales Invoice..."),
-    callback(r) {
-      if (!r.message) {
-        return;
-      }
-      const invoiceDoc = r.message;
-      dialog.hide();
-      upsert_primary_clearing_service(frm, invoiceDoc);
-      mark_charges_as_invoiced(frm, charges, invoiceDoc);
-      sync_clearing_service_invoice_metrics(frm);
-      frm
-        .save()
-        .then(() => {
-          frappe.msgprint(
-            __("Sales Invoice {0} created successfully as Draft. You can edit and submit it.", [
-              invoiceDoc.name,
-            ])
-          );
-        })
-        .then(() => frm.reload_doc());
-    },
-  });
+      freeze: true,
+      freeze_message: __("Preparing Sales Invoice..."),
+    });
+
+    if (!response.message) {
+      return;
+    }
+
+    const doclist = frappe.model.sync(response.message);
+    dialog.hide();
+    if (doclist && doclist.length) {
+      frappe.set_route("Form", doclist[0].doctype, doclist[0].name);
+    }
+  } catch (error) {
+    console.error("Failed to prepare Sales Invoice draft", error);
+    frappe.msgprint(__("Unable to prepare Sales Invoice draft. Please try again."));
+  }
 }
 
 function mark_charges_as_invoiced(frm, charges, invoiceDoc) {
@@ -1088,12 +1085,76 @@ function objects_shallow_equal(a, b) {
   });
 }
 
-function open_payment_dialog(frm, rows) {
+function get_outstanding_service_invoice_total(frm) {
+  return (frm.doc.clearing_services || []).reduce((total, row) => {
+    if (!row || !row.reference_number) {
+      return total;
+    }
+    return total + flt(row.outstanding_amount || 0);
+  }, 0);
+}
+
+function has_outstanding_service_invoices(frm) {
+  return get_outstanding_service_invoice_total(frm) > 0.000001;
+}
+
+async function fetch_invoice_currency_snapshots(invoiceNames, targetCurrency) {
+  if (!invoiceNames.length) {
+    return [];
+  }
+
+  const resp = await frappe.call({
+    method:
+      "clearing.clearing.doctype.clearing_charges.clearing_charges.get_sales_invoice_currency_snapshots",
+    args: {
+      invoice_names: invoiceNames,
+      target_currency: targetCurrency || null,
+    },
+  });
+
+  return resp.message || [];
+}
+
+async function get_outstanding_service_invoices(frm) {
+  const invoiceNames = Array.from(
+    new Set(
+      (frm.doc.clearing_services || [])
+        .map((row) => (row && row.reference_number ? row.reference_number : null))
+        .filter((name) => !!name)
+    )
+  );
+
+  if (!invoiceNames.length) {
+    return [];
+  }
+
+  const rows = await fetch_invoice_currency_snapshots(invoiceNames, frm.doc.currency);
+  const filtered = rows
+    .filter((row) => parseInt(row.docstatus, 10) === 1)
+    .filter((row) => flt(row.outstanding_amount_in_party_currency || 0) > 0)
+    .map((row) => ({
+      name: row.name,
+      status: row.status,
+      due_date: row.due_date,
+      party_account_currency: row.party_account_currency,
+      target_currency: row.target_currency,
+      outstanding_amount: flt(row.outstanding_amount_in_party_currency || 0),
+      outstanding_amount_cc: flt(row.outstanding_amount_in_target_currency || 0),
+      exchange_rate_to_cc: flt(row.exchange_rate_to_target || 0),
+    }));
+
+  filtered.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  return filtered;
+}
+
+function open_payment_dialog(frm, rows, invoiceRows = []) {
+  const includeServiceInvoices = !!invoiceRows.length;
+
   const currency =
     frm.doc.currency ||
     (frappe.boot && frappe.boot.sysdefaults && frappe.boot.sysdefaults.currency);
 
-  const options = rows.map((row, index) => {
+  const options = rows.map((row) => {
     const outstanding = flt(row.outstanding || 0);
     const labelParts = [row.journal_entry];
     if (row.item_label) {
@@ -1120,49 +1181,113 @@ function open_payment_dialog(frm, rows) {
     rowByName[row.journal_entry] = row;
   });
 
+  const invoiceOptions = invoiceRows.map((row) => {
+    const outstanding = flt(row.outstanding_amount || 0);
+    const partyCurrency = row.party_account_currency || currency;
+    const formattedOutstanding = format_currency(outstanding, partyCurrency);
+    const convertedOutstanding = format_currency(
+      flt(row.outstanding_amount_cc || 0),
+      currency
+    );
+    const labelParts = [row.name];
+    labelParts.push(__("Outstanding: {0}", [formattedOutstanding]));
+    if (partyCurrency !== currency) {
+      labelParts.push(__("Clearing Currency: {0}", [convertedOutstanding]));
+    }
+    if (row.status) {
+      labelParts.push(row.status);
+    }
+    return {
+      label: labelParts.join(" | "),
+      value: row.name,
+      outstanding,
+      checked: false,
+      description:
+        partyCurrency === currency
+          ? __('Outstanding: {0}', [formattedOutstanding])
+          : __(
+              "Outstanding: {0} | Clearing Currency: {1}",
+              [formattedOutstanding, convertedOutstanding]
+            ),
+    };
+  });
+  const invoiceByName = {};
+  invoiceRows.forEach((row) => {
+    invoiceByName[row.name] = row;
+  });
+
   let dialog;
   dialog = new frappe.ui.Dialog({
     title: __("Make Payment"),
     fields: [
       {
         fieldname: "journal_entries",
-        label: __("Journal Entries"),
+        label: includeServiceInvoices
+          ? __("Journal Entries (optional)")
+          : __("Journal Entries"),
         fieldtype: "MultiCheck",
         options: options,
         columns: "20rem",
         select_all: true,
         sort_options: false,
-        reqd: 1,
+        reqd: includeServiceInvoices ? 0 : 1,
+      },
+      {
+        fieldname: "sales_invoices",
+        label: __("Sales Invoices"),
+        fieldtype: "MultiCheck",
+        options: invoiceOptions,
+        columns: "20rem",
+        select_all: false,
+        sort_options: false,
+        reqd: 0,
+        depends_on: includeServiceInvoices ? "eval:1" : "eval:0",
       },
       {
         fieldname: "amount_to_pay",
         label: __("Total Amount to Pay (optional)"),
         fieldtype: "Currency",
-        description: __("Leave blank to pay the full outstanding amount for the selected entries."),
+        description: __(
+          "Leave blank to pay full outstanding for selected Journal Entries and Sales Invoices."
+        ),
       },
     ],
     primary_action_label: __("Proceed"),
     primary_action(values) {
       const selectedValues = (values.journal_entries || []).filter(Boolean);
-      if (!selectedValues.length) {
-        frappe.msgprint(__("Please select at least one Journal Entry."));
+      const selectedInvoices = (values.sales_invoices || []).filter(Boolean);
+      if (!selectedValues.length && !selectedInvoices.length) {
+        frappe.msgprint(
+          __("Please select at least one Journal Entry or Sales Invoice.")
+        );
         return;
       }
 
       const selectedRows = selectedValues
         .map((name) => rowByName[name])
         .filter((row) => !!row);
-      if (!selectedRows.length) {
+      if (selectedValues.length && !selectedRows.length) {
         frappe.msgprint(__("The selected Journal Entries could not be found. Please try again."));
         return;
       }
+      const selectedInvoiceRows = selectedInvoices
+        .map((name) => invoiceByName[name])
+        .filter((row) => !!row);
+      if (selectedInvoices.length && !selectedInvoiceRows.length) {
+        frappe.msgprint(__("The selected Sales Invoices could not be found. Please try again."));
+        return;
+      }
 
-      const totalOutstanding = selectedRows.reduce(
-        (acc, row) => acc + flt(row.outstanding || 0),
-        0
-      );
+      const totalOutstanding =
+        selectedRows.reduce((acc, row) => acc + flt(row.outstanding || 0), 0) +
+        selectedInvoiceRows.reduce(
+          (acc, row) => acc + flt(row.outstanding_amount || 0),
+          0
+        );
       if (totalOutstanding <= 0) {
-        frappe.msgprint(__("The selected Journal Entries have no outstanding balance."));
+        frappe.msgprint(
+          __("The selected Journal Entries and Sales Invoices have no outstanding balance.")
+        );
         return;
       }
 
@@ -1177,12 +1302,16 @@ function open_payment_dialog(frm, rows) {
       }
 
       dialog.hide();
-      const args = { journal_entries: selectedValues };
+      const args = {
+        journal_entries: selectedValues,
+        sales_invoices: selectedInvoices,
+        clearing_charges: frm.doc.name,
+      };
       if (typeof amount === "number" && !Number.isNaN(amount)) {
         args.total_amount = amount;
       }
       frappe.call({
-        method: "clearing.api.journal_entry.make_payment_entry_from_journal_entries",
+        method: "clearing.api.payment_entry.make_payment_entry_from_references",
         args,
         freeze: true,
         freeze_message: __("Preparing Payment Entry..."),
@@ -1252,16 +1381,29 @@ function upsert_primary_clearing_service(frm, invoiceDoc) {
     invoiceDoc.posting_date || frappe.datetime.nowdate()
   );
   frappe.model.set_value(doctype, docname, "invoice_status", invoiceDoc.status || "Draft");
+  const partyCurrency =
+    invoiceDoc.party_account_currency || invoiceDoc.currency || frm.doc.currency;
+  frappe.model.set_value(doctype, docname, "invoice_currency", invoiceDoc.currency || null);
+  frappe.model.set_value(doctype, docname, "party_account_currency", partyCurrency || null);
   if (Object.prototype.hasOwnProperty.call(invoiceDoc, "grand_total")) {
-    frappe.model.set_value(doctype, docname, "grand_total", invoiceDoc.grand_total || 0);
+    const grandTotal = flt(invoiceDoc.grand_total || 0);
+    frappe.model.set_value(doctype, docname, "grand_total_in_party_currency", grandTotal);
+    frappe.model.set_value(doctype, docname, "grand_total", grandTotal);
   }
   const outstanding =
     invoiceDoc.outstanding_amount ??
     invoiceDoc.outstanding_amount_after_payment ??
     null;
   if (outstanding !== null) {
-    frappe.model.set_value(doctype, docname, "outstanding_amount", outstanding);
+    frappe.model.set_value(
+      doctype,
+      docname,
+      "outstanding_amount_in_party_currency",
+      flt(outstanding)
+    );
+    frappe.model.set_value(doctype, docname, "outstanding_amount", flt(outstanding));
   }
+  frappe.model.set_value(doctype, docname, "exchange_rate_to_cc", 1);
   frm.refresh_field("clearing_services");
 }
 
@@ -1285,16 +1427,7 @@ async function sync_clearing_service_invoice_metrics(frm) {
   }
 
   try {
-    const { message } = await frappe.call({
-      method: "frappe.client.get_list",
-      args: {
-        doctype: "Sales Invoice",
-        filters: { name: ["in", invoices] },
-        fields: ["name", "grand_total", "outstanding_amount", "status", "docstatus"],
-        limit_page_length: invoices.length,
-      },
-    });
-
+    const message = await fetch_invoice_currency_snapshots(invoices, frm.doc.currency);
     const dataByName = {};
     (message || []).forEach((invoice) => {
       dataByName[invoice.name] = invoice;
@@ -1331,14 +1464,50 @@ async function sync_clearing_service_invoice_metrics(frm) {
       frappe.model.set_value(
         doctype,
         docname,
+        "reference_date",
+        invoice.posting_date || row.reference_date || frappe.datetime.nowdate()
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
+        "invoice_currency",
+        invoice.invoice_currency || row.invoice_currency || null
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
+        "party_account_currency",
+        invoice.party_account_currency || row.party_account_currency || null
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
+        "grand_total_in_party_currency",
+        flt(invoice.grand_total_in_party_currency || 0)
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
+        "outstanding_amount_in_party_currency",
+        flt(invoice.outstanding_amount_in_party_currency || 0)
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
+        "exchange_rate_to_cc",
+        flt(invoice.exchange_rate_to_target || 0)
+      );
+      frappe.model.set_value(
+        doctype,
+        docname,
         "grand_total",
-        flt(invoice.grand_total || 0)
+        flt(invoice.grand_total_in_target_currency || 0)
       );
       frappe.model.set_value(
         doctype,
         docname,
         "outstanding_amount",
-        flt(invoice.outstanding_amount || 0)
+        flt(invoice.outstanding_amount_in_target_currency || 0)
       );
       frappe.model.set_value(
         doctype,
